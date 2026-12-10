@@ -106,7 +106,36 @@ typedef struct MOVStsc {
     int first;
     int count;
     int id;
+    int index; ///< first index entry of these chunks or fragment, INT_MAX if none
 } MOVStsc;
+
+typedef enum MOVComponentType {
+    /* ISO/IEC 23001-17 Table 1 */
+    MOV_CMPD_TYPE_MONOCHROME = 0,
+} MOVComponentType;
+
+typedef struct MOVCmpd {
+    uint32_t component_count;
+    uint16_t *component_types;
+} MOVCmpd;
+
+typedef struct MOVUnccComponent {
+    uint16_t component_index;
+    uint16_t component_bit_depth;
+    uint8_t component_format;
+    uint8_t component_align_size;
+} MOVUnccComponent;
+
+typedef struct MOVUncc {
+    uint8_t version;
+    uint32_t profile;
+    uint32_t component_count;
+    MOVUnccComponent *components;
+    uint8_t sampling_type, interleave_type, block_size;
+    uint32_t pixel_size, row_align_size, tile_align_size;
+    uint32_t num_tile_cols_minus_one, num_tile_rows_minus_one;
+    uint8_t block_flags;
+} MOVUncc;
 
 typedef struct MOVElst {
     int64_t duration;
@@ -216,6 +245,12 @@ typedef struct MOVVorbisDescription {
     uint32_t sample_rate; ///< from the identification header
 } MOVVorbisDescription;
 
+typedef struct MOVSampleDescription {
+    uint32_t *palette;
+    uint8_t *extradata;
+    int extradata_size;
+} MOVSampleDescription;
+
 typedef struct MOVStreamContext {
     AVIOContext *pb;
     int refcount;
@@ -238,10 +273,13 @@ typedef struct MOVStreamContext {
     MOVCtts *ctts_data;
     unsigned int stsc_count;
     MOVStsc *stsc_data;
-    unsigned int stsc_index;
-    int stsc_sample;
+    unsigned int stsc_allocated_size; ///< with fragment runs appended
+    unsigned int stsc_fragment_count; ///< fragment runs after the original chunk runs
+    unsigned int stsc_index; ///< stsc entry of the last sample description lookup
     unsigned int stps_count;
     unsigned *stps_data;  ///< partial sync sample for mpeg-2 open gop
+    MOVCmpd *cmpd;
+    MOVUncc *uncc;
     MOVElst *elst_data;
     unsigned int elst_count;
     int tts_index;
@@ -276,8 +314,6 @@ typedef struct MOVStreamContext {
     int h_spacing;        ///< pasp hSpacing
     int v_spacing;        ///< pasp vSpacing
     int dts_shift;        ///< dts shift when ctts is negative
-    uint32_t palette[256];
-    int has_palette;
     int64_t data_size;
     uint32_t tmcd_flags;  ///< tmcd track flags
     uint8_t tmcd_nb_frames;  ///< tmcd number of frames per tick / second
@@ -298,11 +334,10 @@ typedef struct MOVStreamContext {
     int nb_frames_for_fps;
     int64_t duration_for_fps;
 
-    /** extradata array (and size) for multiple stsd */
-    uint8_t **extradata;
-    int *extradata_size;
-    int last_stsd_index;
+    MOVSampleDescription *stsd_data;
     int stsd_count;
+    unsigned int last_stsd_index; ///< description of the extradata last sent, or UINT_MAX
+    const uint32_t *last_palette; ///< palette last sent, NULL after a seek
     /** for each sample description, to read the length of Vorbis packets */
     MOVVorbisDescription *vorbis;
     int64_t vorbis_next_index; ///< next media sample for which block history applies
