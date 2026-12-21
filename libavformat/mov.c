@@ -9267,6 +9267,7 @@ static int mov_read_tenc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
     AVStream *st;
     MOVStreamContext *sc;
+    AVEncryptionInfo *info;
     unsigned int version, pattern, is_protected, iv_size;
 
     if (c->fc->nb_streams < 1)
@@ -9285,42 +9286,54 @@ static int mov_read_tenc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
             return AVERROR(ENOMEM);
         }
     }
+    info = sc->cenc.default_encrypted_sample;
 
-    if (atom.size < 20)
+    if (atom.size < 24)
         return AVERROR_INVALIDDATA;
 
     version = avio_r8(pb); /* version */
     avio_rb24(pb); /* flags */
 
     avio_r8(pb); /* reserved */
+    /* nibble-packed default_Crypt_Byte_Block and
+     * default_Skip_Byte_Block */
     pattern = avio_r8(pb);
+    is_protected = avio_r8(pb);
+    iv_size = avio_r8(pb);
 
     if (version > 0) {
-        sc->cenc.default_encrypted_sample->crypt_byte_block = pattern >> 4;
-        sc->cenc.default_encrypted_sample->skip_byte_block = pattern & 0xf;
+        info->crypt_byte_block = pattern >> 4;
+        info->skip_byte_block = pattern & 0xf;
     }
 
-    is_protected = avio_r8(pb);
     sc->cenc.default_is_protected = is_protected;
-    iv_size = avio_r8(pb);
     if (iv_size != 0 && iv_size != 8 && iv_size != 16) {
         av_log(c->fc, AV_LOG_ERROR, "invalid per-sample IV size value\n");
         return AVERROR_INVALIDDATA;
     }
     sc->cenc.per_sample_iv_size = iv_size;
-    if (avio_read(pb, sc->cenc.default_encrypted_sample->key_id, 16) != 16) {
+    if (avio_read(pb, info->key_id, 16) != 16) {
         av_log(c->fc, AV_LOG_ERROR, "failed to read the default key ID\n");
         return AVERROR_INVALIDDATA;
     }
 
-    if (is_protected && !sc->cenc.per_sample_iv_size) {
-        iv_size = avio_r8(pb);
-        if (iv_size != 8 && iv_size != 16) {
+    if (is_protected && !iv_size) {
+        int constant_iv_size;
+        if (atom.size < 25) {
+            av_log(c->fc, AV_LOG_ERROR, "tenc atom too small for the constant IV size\n");
+            return AVERROR_INVALIDDATA;
+        }
+        constant_iv_size = avio_r8(pb);
+        if (constant_iv_size != 8 && constant_iv_size != 16) {
             av_log(c->fc, AV_LOG_ERROR, "invalid default_constant_IV_size in tenc atom\n");
             return AVERROR_INVALIDDATA;
         }
+        if (atom.size < 25 + constant_iv_size) {
+            av_log(c->fc, AV_LOG_ERROR, "tenc atom too small for the constant IV\n");
+            return AVERROR_INVALIDDATA;
+        }
 
-        if (avio_read(pb, sc->cenc.default_encrypted_sample->iv, iv_size) != iv_size) {
+        if (avio_read(pb, info->iv, constant_iv_size) != constant_iv_size) {
             av_log(c->fc, AV_LOG_ERROR, "failed to read the default IV\n");
             return AVERROR_INVALIDDATA;
         }
@@ -9604,11 +9617,31 @@ static int cens_scheme_decrypt(MOVContext *c, MOVStreamContext *sc, AVEncryption
     return 0;
 }
 
+static void cbcs_decrypt_range(struct AVAES *aes, const AVEncryptionInfo *sample,
+                               uint8_t *data, int size)
+{
+    uint8_t iv[16];
+
+    memcpy(iv, sample->iv, sizeof(iv));
+    if (!sample->skip_byte_block) {
+        av_aes_crypt(aes, data, data, size / 16, iv, 1);
+    } else if (sample->crypt_byte_block) {
+        while (size >= 16) {
+            int crypt_blocks = FFMIN(sample->crypt_byte_block, size / 16);
+            int skip_bytes;
+
+            av_aes_crypt(aes, data, data, crypt_blocks, iv, 1);
+            size -= 16 * crypt_blocks;
+            skip_bytes = FFMIN(16 * sample->skip_byte_block, size);
+            data += 16 * crypt_blocks + skip_bytes;
+            size -= skip_bytes;
+        }
+    }
+}
+
 static int cbcs_scheme_decrypt(MOVContext *c, MOVStreamContext *sc, AVEncryptionInfo *sample, uint8_t *input, int size)
 {
-    int i, ret, rem_bytes;
-    uint8_t iv[16];
-    uint8_t *data;
+    int i, ret;
     uint8_t decryption_key[16];
 
     if (!sc->cenc.aes_ctx) {
@@ -9631,13 +9664,8 @@ static int cbcs_scheme_decrypt(MOVContext *c, MOVStreamContext *sc, AVEncryption
 
     /* whole-block full sample encryption */
     if (!sample->subsample_count) {
-        /* decrypt the whole packet */
-        memcpy(iv, sample->iv, 16);
-        av_aes_crypt(sc->cenc.aes_ctx, input, input, size/16, iv, 1);
+        cbcs_decrypt_range(sc->cenc.aes_ctx, sample, input, size);
         return 0;
-    } else if (!sample->crypt_byte_block && !sample->skip_byte_block) {
-        av_log(c->fc, AV_LOG_ERROR, "pattern encryption is not present in 'cbcs' scheme\n");
-        return AVERROR_INVALIDDATA;
     }
 
     for (i = 0; i < sample->subsample_count; i++) {
@@ -9650,20 +9678,8 @@ static int cbcs_scheme_decrypt(MOVContext *c, MOVStreamContext *sc, AVEncryption
         input += sample->subsamples[i].bytes_of_clear_data;
         size -= sample->subsamples[i].bytes_of_clear_data;
 
-        /* decrypt the encrypted bytes */
-        memcpy(iv, sample->iv, 16);
-        data = input;
-        rem_bytes = sample->subsamples[i].bytes_of_protected_data;
-        while (rem_bytes > 0) {
-            if (rem_bytes < 16*sample->crypt_byte_block) {
-                break;
-            }
-            av_aes_crypt(sc->cenc.aes_ctx, data, data, sample->crypt_byte_block, iv, 1);
-            data += 16*sample->crypt_byte_block;
-            rem_bytes -= 16*sample->crypt_byte_block;
-            data += FFMIN(16*sample->skip_byte_block, rem_bytes);
-            rem_bytes -= FFMIN(16*sample->skip_byte_block, rem_bytes);
-        }
+        cbcs_decrypt_range(sc->cenc.aes_ctx, sample, input,
+                           sample->subsamples[i].bytes_of_protected_data);
         input += sample->subsamples[i].bytes_of_protected_data;
         size -= sample->subsamples[i].bytes_of_protected_data;
     }
